@@ -178,49 +178,84 @@ let S={profile:{},days:{}};
 try{const r=localStorage.getItem(KEY);if(r)S=JSON.parse(r)}catch(e){}
 S.profile??={};S.days??={};
 const Pf=S.profile;
-let cur=today(),db=null,base='',ready=false,timer=0;
+/* Supabase project for the GitHub Pages version. The publishable key is meant to be public:
+   Row Level Security in supabase/setup.sql keeps each person's rows private. */
+const SUPA={url:'',key:''};
+let cur=today(),R=null,ready=false,timer=0,sb=null,sbUser=null;
 const dirty=new Set(),busy=new Set();
+try{for(const k of JSON.parse(localStorage.getItem(KEY+'.dirty')||'[]'))dirty.add(k)}catch(e){}
 const D=(k=cur)=>S.days[k]??={};
 const getD=k=>S.days[k]||{};
 function setSync(t,cls){const e=$('#sync');e.className='sync '+(cls||'');e.lastElementChild.textContent=t}
+function keepDirty(){try{localStorage.setItem(KEY+'.dirty',JSON.stringify([...dirty]))}catch(e){}}
 function save(k){
   try{localStorage.setItem(KEY,JSON.stringify(S))}catch(e){}
-  if(k){dirty.add(k);clearTimeout(timer);timer=setTimeout(flush,700)}
+  if(k){dirty.add(k);keepDirty();clearTimeout(timer);timer=setTimeout(flush,700)}
 }
 async function flush(){
-  if(!db||!ready)return;
+  if(!R||!ready)return;
   for(const k of[...dirty]){
     if(busy.has(k))continue;
     dirty.delete(k);busy.add(k);
     const data=k==='profile'?S.profile:S.days[k.slice(2)]||{};
-    try{await db.doc(base+'/'+k).set(JSON.parse(JSON.stringify(data)))}
+    try{await R.save(k,JSON.parse(JSON.stringify(data)))}
     catch(e){dirty.add(k);setSync('Sync failed, kept on device','err')}
     busy.delete(k);
   }
-  if(dirty.size)timer=setTimeout(flush,1500);else setSync('Synced to your account','on');
+  keepDirty();
+  if(dirty.size)timer=setTimeout(flush,4000);else setSync('Synced to '+R.label,'on');
 }
-const docId=d=>d.id||d.ref?.id||String(d.path||'').split('/').pop();
-async function connect(){
-  if(!window.claude?.use)return;
+/* Pull everything from the account; edits not yet sent stay as they are on this device. */
+async function pull(){
+  if(!R)return;
   const t=setTimeout(()=>{if(!ready)setSync('Saved on this device')},10000);
   try{
-    db=await claude.use('db');const u=await claude.use('user');
-    if(!db||!u){db=null;return}
-    base='data/users/'+(await u.id());
-    const snap=await db.collection(base).get();
-    const have=new Set();
-    for(const d of snap.docs){
-      const k=docId(d),v=d.data();have.add(k);
+    const{rows,complete}=await R.load();const have=new Set();
+    for(const[k,v]of rows){
+      have.add(k);if(dirty.has(k))continue;
       if(k==='profile')Object.assign(S.profile,v);
       else if(k.startsWith('d-'))S.days[k.slice(2)]={...v};
     }
-    if(!snap.metadata?.fromCache){
+    if(complete){
       for(const k of Object.keys(S.days))if(!have.has('d-'+k)&&Object.keys(S.days[k]).length)dirty.add('d-'+k);
       if(!have.has('profile')&&Object.keys(S.profile).length)dirty.add('profile');
     }
-    ready=true;save();setSync('Synced to your account','on');flush();render();
-  }catch(e){db=null;setSync('Saved on this device')}
+    ready=true;save();setSync('Synced to '+R.label,'on');flush();render();
+  }catch(e){setSync('Sync failed, kept on device','err')}
   finally{clearTimeout(t)}
+}
+const docId=d=>d.id||d.ref?.id||String(d.path||'').split('/').pop();
+async function connectClaude(){
+  try{
+    const db=await claude.use('db'),u=await claude.use('user');
+    if(!db||!u)return;
+    const base='data/users/'+(await u.id());
+    R={label:'your claude.ai account',
+      async load(){const snap=await db.collection(base).get();return{rows:snap.docs.map(d=>[docId(d),d.data()]),complete:!snap.metadata?.fromCache}},
+      save:(k,v)=>db.doc(base+'/'+k).set(v)};
+    await pull();
+  }catch(e){R=null;setSync('Saved on this device')}
+}
+const sbRemote={label:'your account',
+  async load(){const{data,error}=await sb.from('entries').select('key,data');if(error)throw error;return{rows:data.map(r=>[r.key,r.data]),complete:true}},
+  async save(k,v){const{error}=await sb.from('entries').upsert({key:k,data:v},{onConflict:'user_id,key'});if(error)throw error}};
+function loadScript(src){return new Promise((ok,no)=>{const e=document.createElement('script');e.src=src;e.onload=ok;e.onerror=no;document.head.append(e)})}
+async function connectSupabase(){
+  setSync('Not signed in, saved on this device');
+  try{await loadScript('https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.119.2/dist/umd/supabase.js')}
+  catch(e){setSync('Offline, saved on this device');return}
+  sb=supabase.createClient(SUPA.url,SUPA.key,{auth:{persistSession:true,autoRefreshToken:true,detectSessionInUrl:true}});
+  sb.auth.onAuthStateChange((ev,session)=>{
+    const u=session?.user||null,changed=u?.id!==sbUser?.id;sbUser=u;
+    if(!changed)return;
+    if(u){R=sbRemote;setTimeout(pull,0)}
+    else{R=null;ready=false;setSync('Not signed in, saved on this device')}
+    render();
+  });
+}
+function connect(){
+  if(window.claude?.use)connectClaude();
+  else if(SUPA.url&&SUPA.key)connectSupabase();
 }
 
 /* ---------- derived ---------- */
@@ -434,7 +469,15 @@ ${bar(done,all.length)}
 <div class="flash">${IGBO.map(([ig,en],i)=>`<button data-act="flip" data-k="${i}" class="${known[i]?'known':''}" aria-label="Igbo card ${i+1}"><b>${esc(flipped.has(i)?en:ig)}</b><span class="small mute">${flipped.has(i)?esc(ig):'Igbo'}${known[i]?' · known':''}</span></button>`).join('')}</div>
 </div>
 </div></section>
-<section><h2>Your data</h2><p class="small mute" style="margin-bottom:10px">${db?'Synced to your claude.ai account.':'Stored on this device only. Download a backup now and then, and use it to move to a new phone.'}</p>
+<section><h2>Your data</h2>
+${sb?(sbUser?`<p style="margin-bottom:10px">Signed in as <b>${esc(sbUser.email)}</b>. Everything syncs between your devices.</p><p style="margin-bottom:14px"><button class="btn sm" data-act="signout">Sign out</button></p>`
+:`<p class="small mute" style="margin-bottom:10px">Sign in to sync between your phone and laptop. Until then, everything stays on this device.</p>
+<form data-form="auth" class="grid" style="grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:8px;margin-bottom:6px">
+<input id="au-email" name="email" type="email" autocomplete="email" placeholder="Email" required>
+<input id="au-pass" name="password" type="password" autocomplete="current-password" placeholder="Password (8+ characters)" minlength="8" required>
+<button class="btn pri" value="in">Sign in</button><button class="btn" value="up">Create account</button></form>
+<p class="small" id="authmsg" style="margin-bottom:14px"></p>`)
+:`<p class="small mute" style="margin-bottom:10px">${R?'Synced to '+esc(R.label)+'.':'Stored on this device only. Download a backup now and then, and use it to move to a new phone.'}</p>`}
 <div class="row"><button class="btn" data-act="export">Download backup</button><label class="btn" style="display:inline-flex;align-items:center">Restore from backup<input type="file" accept="application/json,.json" data-act="import" class="hide"></label></div>
 <p class="small mute" id="datamsg" style="margin-top:8px"></p></section>`;
 }
@@ -465,7 +508,7 @@ V.addEventListener('change',e=>{
   else if(a==='chstart'&&t.value){Pf.chStart=t.value;save('profile');render()}
   else if(a==='exdate'&&t.value){const ex=exams().map(x=>({...x}));const x=ex.find(x=>x.id===k);x.date=t.value;delete x.ph;Pf.exams=ex;save('profile');render()}
   else if(a==='bw'){day.bw=t.value;save('d-'+cur);render()}
-  else if(a==='import'&&t.files[0]){t.files[0].text().then(txt=>{const o=JSON.parse(txt);if(!o||typeof o.days!=='object')throw 0;Object.assign(S.profile,o.profile||{});for(const[k,v]of Object.entries(o.days)){S.days[k]={...(S.days[k]||{}),...v};dirty.add('d-'+k)}save('profile');render();$('#datamsg').textContent='Backup restored.'}).catch(()=>{$('#datamsg').textContent='That file is not a Life OS backup.'})}
+  else if(a==='import'&&t.files[0]){t.files[0].text().then(txt=>{const o=JSON.parse(txt);if(!o||typeof o.days!=='object')throw 0;Object.assign(S.profile,o.profile||{});dirty.add('profile');for(const[k,v]of Object.entries(o.days)){S.days[k]={...(S.days[k]||{}),...v};dirty.add('d-'+k)}save('profile');render();$('#datamsg').textContent='Backup restored.'}).catch(()=>{$('#datamsg').textContent='That file is not a Life OS backup.'})}
 });
 V.addEventListener('input',e=>{
   const t=e.target,a=t.dataset.act;if(!a)return;const day=D();
@@ -488,6 +531,7 @@ V.addEventListener('click',e=>{
   else if(a==='delstudy'){day.study.splice(+t.dataset.i,1);save('d-'+cur);render()}
   else if(a==='delcomp'){Pf.comps.splice(+t.dataset.i,1);save('profile');render()}
   else if(a==='export'){const txt=JSON.stringify(S);try{const u=URL.createObjectURL(new Blob([txt],{type:'application/json'}));const l=document.createElement('a');l.href=u;l.download='life-os-backup-'+today()+'.json';document.body.append(l);l.click();l.remove();setTimeout(()=>URL.revokeObjectURL(u),5000);$('#datamsg').textContent='Backup downloaded. If nothing downloaded, it was copied instead.';navigator.clipboard?.writeText(txt).catch(()=>{})}catch(err){$('#datamsg').textContent='Could not download here.'}}
+  else if(a==='signout'){sb.auth.signOut()}
   else if(a==='flip'){const i=+k;flipped.has(i)?flipped.delete(i):flipped.add(i);render()}
 });
 V.addEventListener('dblclick',e=>{const t=e.target.closest('button[data-act=flip]');if(!t)return;const i=+t.dataset.k;(Pf.igbo??={})[i]=!Pf.igbo[i];save('profile');render()});
@@ -495,13 +539,19 @@ let lp;V.addEventListener('pointerdown',e=>{const t=e.target.closest('button[dat
 for(const x of['pointerup','pointerleave','pointercancel'])V.addEventListener(x,()=>clearTimeout(lp));
 V.addEventListener('submit',e=>{
   e.preventDefault();const f=e.target,F=Object.fromEntries(new FormData(f));
+  if(f.dataset.form==='auth'){
+    const msg=$('#authmsg'),up=e.submitter?.value==='up';msg.textContent=up?'Creating your account…':'Signing in…';
+    const p=up?sb.auth.signUp({email:F.email,password:F.password,options:{emailRedirectTo:location.origin+location.pathname}}):sb.auth.signInWithPassword({email:F.email,password:F.password});
+    p.then(({data,error})=>{if(error)msg.textContent=error.message;else if(up&&!data.session)msg.textContent='Check your email and tap the confirm link, then sign in here.'}).catch(()=>{msg.textContent='Could not reach the server. Try again when you have signal.'});
+    return;
+  }
   if(f.dataset.form==='sale'){const k=F.date||cur;const x=S.days[k]??={};(x.sales??=[]).push({amt:+F.amt,src:F.src,note:F.note||''});save('d-'+k)}
   else if(f.dataset.form==='study'){(D().study??=[]).push({sub:F.sub,min:+F.min,what:F.what||''});save('d-'+cur)}
   else if(f.dataset.form==='comp'){(Pf.comps??=[]).push({name:F.name,date:F.date,res:F.res||''});Pf.comps.sort((a,b)=>a.date<b.date?-1:1);save('profile')}
   render();
 });
 addEventListener('hashchange',route);
-addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible'){if(cur!==today()&&!document.activeElement?.matches('input,textarea'))cur=today();render()}else flush()});
+addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible'){if(cur!==today()&&!document.activeElement?.matches('input,textarea'))cur=today();render();if(ready)pull()}else flush()});
 setInterval(()=>{if(tab==='today'&&!document.activeElement?.matches('input,textarea,select'))render()},60000);
 
 route();
