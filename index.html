@@ -180,7 +180,7 @@ S.profile??={};S.days??={};
 const Pf=S.profile;
 /* Supabase project for the GitHub Pages version. The publishable key is meant to be public:
    Row Level Security in supabase/setup.sql keeps each person's rows private. */
-const SUPA={url:'',key:''};
+const SUPA={url:'https://bsrhusiwldvoiyhnxeju.supabase.co',key:'sb_publishable_XkQ9rcQaoctnW9bKtL_Qsg_p7Okl076'};
 let cur=today(),R=null,ready=false,timer=0,sb=null,sbUser=null;
 const dirty=new Set(),busy=new Set();
 try{for(const k of JSON.parse(localStorage.getItem(KEY+'.dirty')||'[]'))dirty.add(k)}catch(e){}
@@ -244,7 +244,7 @@ async function connectSupabase(){
   setSync('Not signed in, saved on this device');
   try{await loadScript('https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.119.2/dist/umd/supabase.js')}
   catch(e){setSync('Offline, saved on this device');return}
-  sb=supabase.createClient(SUPA.url,SUPA.key,{auth:{persistSession:true,autoRefreshToken:true,detectSessionInUrl:true}});
+  sb=supabase.createClient(SUPA.url,SUPA.key,{auth:{persistSession:true,autoRefreshToken:true,detectSessionInUrl:true}});render();
   sb.auth.onAuthStateChange((ev,session)=>{
     const u=session?.user||null,changed=u?.id!==sbUser?.id;sbUser=u;
     if(!changed)return;
